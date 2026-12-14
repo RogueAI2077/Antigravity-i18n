@@ -10,11 +10,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { spawn, spawnSync } from 'node:child_process';
-import { PROJECT_DIR } from '../core/bundle.mjs';
+import { PROJECT_DIR, readPreferences, writePreferences } from '../core/bundle.mjs';
 
 export const PID_FILE = path.join(os.tmpdir(), 'agzh-watcher.pid');
 export const LAUNCHD_ID = 'io.github.rogueai2077.agzh';
 const WATCHER_ENTRY = path.join(PROJECT_DIR, 'src', 'host', 'browser-cdp.mjs');
+export const WIN_DISCOVERY_COOLDOWN_MS = 60_000;
+const winDiscoveryCache = new Map(); // editionKey -> { path: string, checkedAt: number }
+
+export function resetWindowsDiscoveryCache() {
+  winDiscoveryCache.clear();
+}
 
 const EDITIONS = [
   { key: 'stable', name: 'Antigravity', bundleId: 'com.google.antigravity', winFolder: 'antigravity', winBin: 'Antigravity.exe' },
@@ -49,6 +55,20 @@ export function formatUtf16LeVbsBuffer(vbsLinesOrText) {
   return Buffer.from(`\uFEFF${body}\r\n`, 'utf16le');
 }
 
+/**
+ * Builds the Windows Startup UTF-16LE VBScript launching the background watcher silently.
+ * Escapes ALL double quotes (including outer path quotes) for VBScript string literal syntax.
+ */
+export function buildWindowsWatcherVbs(execPath = process.execPath, watcherEntry = WATCHER_ENTRY) {
+  const rawCmd = `"${execPath}" --disable-warning=ExperimentalWarning "${watcherEntry}"`;
+  const escapedCmd = rawCmd.replace(/"/g, '""');
+  return formatUtf16LeVbsBuffer([
+    'Dim sh',
+    'Set sh = CreateObject("WScript.Shell")',
+    `sh.Run "${escapedCmd}", 0, False`
+  ]);
+}
+
 export function resolveWindowsSpecialFolder(folderName, fallbackPath) {
   if (process.platform !== 'win32') return fallbackPath;
   try {
@@ -62,10 +82,203 @@ export function resolveWindowsSpecialFolder(folderName, fallbackPath) {
   return fallbackPath;
 }
 
-export function locateInstallations({ platform = process.platform, homeDir = os.homedir(), env = process.env } = {}) {
-  const pMod = platform === 'win32' ? path.win32 : path;
+export function getWindowsShortcutDirs({
+  homeDir = os.homedir(),
+  env = process.env,
+  resolveSpecialFolder = resolveWindowsSpecialFolder
+} = {}) {
+  const roamingDir = env.APPDATA || path.win32.join(homeDir, 'AppData', 'Roaming');
+  const desktopDir = resolveSpecialFolder('Desktop', path.win32.join(homeDir, 'Desktop'));
+  const programsDir = resolveSpecialFolder(
+    'Programs',
+    path.win32.join(roamingDir, 'Microsoft', 'Windows', 'Start Menu', 'Programs')
+  );
+  const taskBarDir = path.win32.join(
+    roamingDir,
+    'Microsoft',
+    'Internet Explorer',
+    'Quick Launch',
+    'User Pinned',
+    'TaskBar'
+  );
+  return { desktopDir, programsDir, taskBarDir };
+}
 
-  return EDITIONS.map((ed) => {
+function resolveCandidateExecutable(rawPath, ed, { existsSync = fs.existsSync, statSync = fs.statSync } = {}) {
+  const cleaned = String(rawPath || '').trim().replace(/^"|"$/g, '');
+  if (!cleaned) return '';
+  try {
+    if (!existsSync(cleaned)) return '';
+    let isDir = false;
+    try {
+      isDir = Boolean(statSync(cleaned)?.isDirectory?.());
+    } catch {}
+    if (isDir) {
+      const joined = cleaned.includes('\\') ? path.win32.join(cleaned, ed.winBin) : path.join(cleaned, ed.winBin);
+      return existsSync(joined) ? joined : '';
+    }
+    const base = path.win32.basename(cleaned).toLowerCase();
+    if (base === ed.winBin.toLowerCase()) return cleaned;
+    const isOtherEditionBin = EDITIONS.some((other) => other.key !== ed.key && other.winBin.toLowerCase() === base);
+    if (ed.key === 'stable' && !isOtherEditionBin) return cleaned;
+  } catch {}
+  return '';
+}
+
+export function buildWindowsDiscoveryScript(editions = EDITIONS) {
+  const esc = (s) => String(s).replace(/'/g, "''");
+  const targetEntries = editions.map((ed) => `@{ Key = '${esc(ed.key)}'; Bin = '${esc(ed.winBin)}' }`).join(',\n  ');
+  return `
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$targets = @(
+  ${targetEntries}
+)
+$found = @{}
+
+function Test-AgExe([string]$p, [string]$bin) {
+  if ([string]::IsNullOrWhiteSpace($p)) { return $null }
+  $clean = ($p.Trim().Trim('"') -replace ',\\s*-?\\d+$', '').Trim().Trim('"')
+  if ([string]::IsNullOrWhiteSpace($clean)) { return $null }
+  if (Test-Path -LiteralPath $clean -PathType Container) {
+    $cand = Join-Path $clean $bin
+    if (Test-Path -LiteralPath $cand -PathType Leaf) { return $cand }
+    return $null
+  }
+  if ((Test-Path -LiteralPath $clean -PathType Leaf) -and ([System.IO.Path]::GetFileName($clean) -ieq $bin)) {
+    return $clean
+  }
+  return $null
+}
+
+# 1. Running processes (accurate for custom drives & CJK paths)
+foreach ($t in $targets) {
+  $bin = $t.Bin
+  $procs = Get-CimInstance Win32_Process -Filter ("Name='" + $bin.Replace("'", "''") + "'") -ErrorAction SilentlyContinue
+  foreach ($p in $procs) {
+    $hit = Test-AgExe ([string]$p.ExecutablePath) $bin
+    if ($hit) { $found[$t.Key] = $hit; break }
+  }
+}
+
+# 2. Existing shortcuts in Desktop, Start Menu\\Programs, and Pinned TaskBar
+$remaining = @($targets | Where-Object { -not $found.ContainsKey($_.Key) })
+if ($remaining.Count -gt 0) {
+  $sh = New-Object -ComObject WScript.Shell
+  $roaming = [Environment]::GetFolderPath('ApplicationData')
+  $taskBar = if ($roaming) { Join-Path $roaming 'Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar' } else { $null }
+  $scanDirs = @(
+    [Environment]::GetFolderPath('Desktop'),
+    [Environment]::GetFolderPath('CommonDesktopDirectory'),
+    [Environment]::GetFolderPath('Programs'),
+    [Environment]::GetFolderPath('CommonPrograms'),
+    $taskBar
+  ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique
+
+  foreach ($d in $scanDirs) {
+    if ($remaining.Count -eq 0) { break }
+    Get-ChildItem -LiteralPath $d -Filter '*Antigravity*.lnk' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+      try {
+        $tp = [string]($sh.CreateShortcut($_.FullName).TargetPath)
+        foreach ($t in $remaining) {
+          if (-not $found.ContainsKey($t.Key)) {
+            $hit = Test-AgExe $tp $t.Bin
+            if ($hit) { $found[$t.Key] = $hit }
+          }
+        }
+      } catch {}
+    }
+    $remaining = @($targets | Where-Object { -not $found.ContainsKey($_.Key) })
+  }
+}
+
+# 3. Windows Registry (Uninstall keys + App Paths)
+$remaining = @($targets | Where-Object { -not $found.ContainsKey($_.Key) })
+if ($remaining.Count -gt 0) {
+  $uninstallRoots = @(
+    'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
+    'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
+    'HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'
+  )
+  foreach ($root in $uninstallRoots) {
+    $regItems = Get-ItemProperty -Path $root -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like '*Antigravity*' }
+    foreach ($item in $regItems) {
+      foreach ($t in $remaining) {
+        if ($found.ContainsKey($t.Key)) { continue }
+        foreach ($raw in @([string]$item.InstallLocation, [string]$item.DisplayIcon)) {
+          $hit = Test-AgExe $raw $t.Bin
+          if ($hit) { $found[$t.Key] = $hit; break }
+          if (-not [string]::IsNullOrWhiteSpace($raw)) {
+            $c = ($raw.Trim().Trim('"') -replace ',\\s*-?\\d+$', '').Trim().Trim('"')
+            $parent = Split-Path -Parent $c
+            if ($parent) {
+              $hit2 = Test-AgExe $parent $t.Bin
+              if ($hit2) { $found[$t.Key] = $hit2; break }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  foreach ($t in $targets) {
+    if ($found.ContainsKey($t.Key)) { continue }
+    foreach ($appPathKey in @(
+      ('HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\' + $t.Bin),
+      ('HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\' + $t.Bin)
+    )) {
+      if (Test-Path -LiteralPath $appPathKey) {
+        $defVal = (Get-ItemProperty -LiteralPath $appPathKey -ErrorAction SilentlyContinue).'(default)'
+        $hit = Test-AgExe ([string]$defVal) $t.Bin
+        if ($hit) { $found[$t.Key] = $hit; break }
+      }
+    }
+  }
+}
+
+foreach ($k in $found.Keys) {
+  Write-Output ($k + '|' + $found[$k])
+}
+`;
+}
+
+function runWindowsBatchProbe(editions) {
+  const discovered = {};
+  if (editions.length === 0) return discovered;
+  try {
+    const res = runPowerShellEncoded(buildWindowsDiscoveryScript(editions), 6000);
+    if (res.status !== 0 || !res.stdout?.trim()) return discovered;
+    for (const line of res.stdout.trim().split(/\r?\n/)) {
+      const sep = line.indexOf('|');
+      if (sep <= 0) continue;
+      const key = line.slice(0, sep).trim();
+      const exePath = line.slice(sep + 1).trim();
+      if (key && exePath) discovered[key] = exePath;
+    }
+  } catch {}
+  return discovered;
+}
+
+export function locateInstallations({
+  platform = process.platform,
+  homeDir = os.homedir(),
+  env = process.env,
+  detectedAppPaths = undefined,
+  _winProbe = null,
+  _now = Date.now,
+  _existsSync = fs.existsSync,
+  _statSync = fs.statSync
+} = {}) {
+  const pMod = platform === 'win32' ? path.win32 : path;
+  const isNativeWin32 = platform === 'win32' && (platform === process.platform || typeof _winProbe === 'function');
+  const savedDetectedPaths =
+    detectedAppPaths !== undefined
+      ? detectedAppPaths
+      : platform === 'win32'
+        ? readPreferences().detectedAppPaths || {}
+        : {};
+
+  const items = EDITIONS.map((ed) => {
     let dataDir = '';
     let appPath = '';
 
@@ -75,7 +288,7 @@ export function locateInstallations({ platform = process.platform, homeDir = os.
         pMod.join('/Applications', `${ed.name}.app`),
         pMod.join(homeDir, 'Applications', `${ed.name}.app`)
       ];
-      appPath = candidates.find((p) => fs.existsSync(p)) || '';
+      appPath = candidates.find((p) => _existsSync(p)) || '';
     } else if (platform === 'win32') {
       const roaming = (platform === process.platform && env.APPDATA) || pMod.join(homeDir, 'AppData', 'Roaming');
       const local = (platform === process.platform && env.LOCALAPPDATA) || pMod.join(homeDir, 'AppData', 'Local');
@@ -92,12 +305,16 @@ export function locateInstallations({ platform = process.platform, homeDir = os.
         pMod.join(prog86, ed.winFolder, ed.winBin),
         pMod.join(prog86, ed.name, ed.winBin)
       ];
-      appPath = bins.find((p) => fs.existsSync(p)) || '';
+      appPath =
+        resolveCandidateExecutable(env?.AGZH_APP_PATH, ed, { existsSync: _existsSync, statSync: _statSync }) ||
+        bins.find((p) => _existsSync(p)) ||
+        resolveCandidateExecutable(savedDetectedPaths?.[ed.key], ed, { existsSync: _existsSync, statSync: _statSync }) ||
+        '';
     } else {
       const cfgHome = env.XDG_CONFIG_HOME || pMod.join(homeDir, '.config');
       dataDir = pMod.join(cfgHome, ed.name);
       const slug = ed.key === 'ide' ? 'antigravity-ide' : ed.key === 'insiders' ? 'antigravity-insiders' : 'antigravity';
-      appPath = [`/usr/bin/${slug}`, `/usr/local/bin/${slug}`].find((p) => fs.existsSync(p)) || '';
+      appPath = [`/usr/bin/${slug}`, `/usr/local/bin/${slug}`].find((p) => _existsSync(p)) || '';
     }
 
     const activePortFile = pMod.join(dataDir, 'DevToolsActivePort');
@@ -109,9 +326,64 @@ export function locateInstallations({ platform = process.platform, homeDir = os.
       appPath,
       dataDir,
       activePortFile,
-      present: Boolean(appPath || fs.existsSync(dataDir))
+      present: Boolean(appPath || _existsSync(dataDir))
     };
   });
+
+  if (isNativeWin32) {
+    const now = _now();
+    const editionsToProbe = [];
+    for (const item of items) {
+      if (item.appPath) {
+        winDiscoveryCache.set(item.key, { path: item.appPath, checkedAt: now });
+        continue;
+      }
+      const cached = winDiscoveryCache.get(item.key);
+      if (cached) {
+        if (cached.path && _existsSync(cached.path)) {
+          item.appPath = cached.path;
+          item.present = true;
+          continue;
+        }
+        if (!cached.path && now - cached.checkedAt < WIN_DISCOVERY_COOLDOWN_MS) {
+          continue;
+        }
+      }
+      if (item.key === 'stable' || item.present) {
+        const ed = EDITIONS.find((e) => e.key === item.key);
+        if (ed) editionsToProbe.push(ed);
+      }
+    }
+
+    if (editionsToProbe.length > 0) {
+      const probeFn = typeof _winProbe === 'function' ? _winProbe : runWindowsBatchProbe;
+      const probed = probeFn(editionsToProbe) || {};
+      let shouldPersist = false;
+      const nextDetected = { ...(savedDetectedPaths || {}) };
+
+      for (const ed of editionsToProbe) {
+        const item = items.find((i) => i.key === ed.key);
+        const verified = resolveCandidateExecutable(probed[ed.key], ed, { existsSync: _existsSync, statSync: _statSync });
+        winDiscoveryCache.set(ed.key, { path: verified, checkedAt: now });
+        if (verified && item) {
+          item.appPath = verified;
+          item.present = true;
+          if (nextDetected[ed.key] !== verified) {
+            nextDetected[ed.key] = verified;
+            shouldPersist = true;
+          }
+        }
+      }
+
+      if (shouldPersist && platform === process.platform && typeof _winProbe !== 'function' && detectedAppPaths === undefined) {
+        try {
+          writePreferences({ detectedAppPaths: nextDetected });
+        } catch {}
+      }
+    }
+  }
+
+  return items;
 }
 
 /**
@@ -308,11 +580,7 @@ export function buildDesktopLaunchers({ homeDir = os.homedir() } = {}) {
       created.push(appDir);
     }
   } else if (process.platform === 'win32') {
-    const desktopDir = resolveWindowsSpecialFolder('Desktop', path.win32.join(homeDir, 'Desktop'));
-    const programsDir = resolveWindowsSpecialFolder(
-      'Programs',
-      path.win32.join(process.env.APPDATA || path.win32.join(homeDir, 'AppData', 'Roaming'), 'Microsoft', 'Windows', 'Start Menu', 'Programs')
-    );
+    const { desktopDir, programsDir, taskBarDir } = getWindowsShortcutDirs({ homeDir });
 
     for (const item of installs) {
       const legacyLnk = path.win32.join(desktopDir, `${item.name} (中文).lnk`);
@@ -332,8 +600,8 @@ export function buildDesktopLaunchers({ homeDir = os.homedir() } = {}) {
         $sc.IconLocation = '${esc(item.appPath)},0'
         $sc.Save()
 
-        # Also update existing user-writable Desktop / Start Menu shortcuts so normal icon clicks work seamlessly
-        $dirs = @('${esc(desktopDir)}', '${esc(programsDir)}')
+        # Also update existing user-writable Desktop / Start Menu / Pinned TaskBar shortcuts so normal icon clicks work seamlessly
+        $dirs = @('${esc(desktopDir)}', '${esc(programsDir)}', '${esc(taskBarDir)}')
         foreach ($d in $dirs) {
           if (-not (Test-Path -LiteralPath $d)) { continue }
           Get-ChildItem -LiteralPath $d -Filter '*.lnk' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
@@ -367,11 +635,7 @@ export function clearDesktopLaunchers({ homeDir = os.homedir() } = {}) {
       }
     }
   } else if (process.platform === 'win32') {
-    const desktopDir = resolveWindowsSpecialFolder('Desktop', path.win32.join(homeDir, 'Desktop'));
-    const programsDir = resolveWindowsSpecialFolder(
-      'Programs',
-      path.win32.join(process.env.APPDATA || path.win32.join(homeDir, 'AppData', 'Roaming'), 'Microsoft', 'Windows', 'Start Menu', 'Programs')
-    );
+    const { desktopDir, programsDir, taskBarDir } = getWindowsShortcutDirs({ homeDir });
 
     for (const ed of EDITIONS) {
       for (const base of [desktopDir, path.win32.join(homeDir, 'Desktop')]) {
@@ -387,13 +651,13 @@ export function clearDesktopLaunchers({ homeDir = os.homedir() } = {}) {
     const esc = (s) => String(s).replace(/'/g, "''");
     const psClean = `
       $sh = New-Object -ComObject WScript.Shell
-      $dirs = @('${esc(desktopDir)}', '${esc(programsDir)}')
+      $dirs = @('${esc(desktopDir)}', '${esc(programsDir)}', '${esc(taskBarDir)}')
       foreach ($d in $dirs) {
         if (-not (Test-Path -LiteralPath $d)) { continue }
-        Get-ChildItem -LiteralPath $d -Filter '*Antigravity*.lnk' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+        Get-ChildItem -LiteralPath $d -Filter '*.lnk' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
           try {
             $s = $sh.CreateShortcut($_.FullName)
-            if ([string]$s.Arguments -match '--remote-debugging-port=0') {
+            if (([string]$_.Name -like '*Antigravity*' -or [string]$s.TargetPath -like '*Antigravity*') -and ([string]$s.Arguments -match '--remote-debugging-port=0')) {
               $s.Arguments = ([string]$s.Arguments -replace '\\s*--remote-debugging-port=0', '').Trim()
               $s.Save()
             }
@@ -472,12 +736,7 @@ export function registerAutostart(enable = true, { homeDir = os.homedir() } = {}
     }
 
     fs.mkdirSync(startupDir, { recursive: true });
-    const cmd = `"${process.execPath.replace(/"/g, '""')}" --disable-warning=ExperimentalWarning "${WATCHER_ENTRY.replace(/"/g, '""')}"`;
-    const vbsBuf = formatUtf16LeVbsBuffer([
-      'Dim sh',
-      'Set sh = CreateObject("WScript.Shell")',
-      `sh.Run "${cmd}", 0, False`
-    ]);
+    const vbsBuf = buildWindowsWatcherVbs(process.execPath, WATCHER_ENTRY);
     fs.writeFileSync(startupVbs, vbsBuf);
     spawnSync('wscript.exe', ['//B', '//NoLogo', startupVbs], { windowsHide: true, stdio: 'ignore' });
     return startupVbs;

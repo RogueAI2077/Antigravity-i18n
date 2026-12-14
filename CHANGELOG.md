@@ -2,6 +2,14 @@
 
 All notable changes to **Antigravity-i18n** (formerly `Antigravity-ZH`) are documented here.
 
+## [2.0.2] — 2026-12-13
+
+### Windows Reliability & Custom Install Path Fixes
+- **Fixed P0 Windows Startup VBScript quote escaping bug (`buildWindowsWatcherVbs`)**: Extracted a testable VBScript builder in `src/host/platform.mjs` that escapes all double quotes inside `sh.Run` (producing valid triple-quoted outer paths), fixing silent `wscript.exe` compilation crashes that prevented the background watcher from starting on Windows.
+- **Fixed P1 custom Windows install path discovery (`locateInstallations`)**: Added tiered Windows executable discovery when `Antigravity.exe` is installed outside the 8 default C-drive folders — supporting `AGZH_APP_PATH` / `config/preferences.json` (`detectedAppPaths`), running process lookup (`Win32_Process`), Desktop/Start Menu/TaskBar `.lnk` targets, and Registry (`Uninstall` + `App Paths`), with in-process caching, 60-second miss cooldown (zero CPU jitter during 3.5s watcher polling), and strict cross-platform test isolation.
+- **Included Windows Pinned TaskBar shortcuts in patching & uninstall**: `buildDesktopLaunchers()` and `clearDesktopLaunchers()` now also patch and clean up `%APPDATA%\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar`.
+- **Fixed Windows `npm test` compatibility (`test/engine.test.mjs`)**: Replaced hardcoded `/tmp` with `os.tmpdir()` and added real regression tests covering VBScript quote escaping with CJK/space paths, `AGZH_APP_PATH` / `detectedAppPaths`, discovery cache & cooldown, and TaskBar shortcut directories.
+
 ## [2.0.1] — 2026-12-01
 
 ### Discoverability, Documentation & Community Health

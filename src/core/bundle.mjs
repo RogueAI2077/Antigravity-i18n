@@ -236,13 +236,21 @@ export function resolveLocaleTag(rawInput) {
 
 export function readPreferences() {
   const saved = readJson(PREFS_PATH, {});
-  return {
+  const prefs = {
     locale: resolveLocaleTag(saved.locale ?? DEFAULT_PREFS.locale),
     preserveDevTerms: saved.preserveDevTerms === true,
     showCapsule: saved.showCapsule !== false,
     hotkeys: saved.hotkeys !== false,
     autoPortBoot: saved.autoPortBoot !== false
   };
+  if (saved.detectedAppPaths && typeof saved.detectedAppPaths === 'object' && !Array.isArray(saved.detectedAppPaths)) {
+    const cleaned = {};
+    for (const [k, v] of Object.entries(saved.detectedAppPaths)) {
+      if (typeof v === 'string' && v.trim()) cleaned[k] = v.trim();
+    }
+    if (Object.keys(cleaned).length > 0) prefs.detectedAppPaths = cleaned;
+  }
+  return prefs;
 }
 
 export function writePreferences(patch = {}) {

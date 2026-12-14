@@ -7,6 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import {
@@ -20,10 +21,15 @@ import {
   resolveLocaleTag
 } from '../src/core/bundle.mjs';
 import {
+  WIN_DISCOVERY_COOLDOWN_MS,
+  buildWindowsDiscoveryScript,
+  buildWindowsWatcherVbs,
   encodePowerShellCommand,
   formatUtf16LeVbsBuffer,
+  getWindowsShortcutDirs,
   locateInstallations,
-  readBrowserEndpoint
+  readBrowserEndpoint,
+  resetWindowsDiscoveryCache
 } from '../src/host/platform.mjs';
 
 test('All 21 global locales maintain 100% key parity with zh-CN baseline and proper RTL flags', () => {
@@ -508,7 +514,7 @@ test('Platform discovery, Windows UTF-16LE VBScript, PowerShell Base64, and CRLF
   assert.equal(winInstalls[0].dataDir, 'C:\\Users\\王小明\\AppData\\Roaming\\Antigravity');
   assert.equal(winInstalls[0].activePortFile, 'C:\\Users\\王小明\\AppData\\Roaming\\Antigravity\\DevToolsActivePort');
 
-  const tmpPort = path.join('/tmp', `agzh-port-test-${process.pid}`);
+  const tmpPort = path.join(os.tmpdir(), `agzh-port-test-${process.pid}`);
   fs.writeFileSync(tmpPort, '62100\r\n/devtools/browser/1234-abcd\r\n', 'utf8');
   const ep = readBrowserEndpoint(tmpPort);
   fs.unlinkSync(tmpPort);
@@ -518,14 +524,19 @@ test('Platform discovery, Windows UTF-16LE VBScript, PowerShell Base64, and CRLF
     wsUrl: 'ws://127.0.0.1:62100/devtools/browser/1234-abcd'
   });
 
-  const vbsBuf = formatUtf16LeVbsBuffer([
-    'Set sh = CreateObject("WScript.Shell")',
-    'sh.Run """C:\\Users\\王小明\\Desktop\\Antigravity-ZH\\bin\\agzh.mjs""", 0, False'
-  ]);
+  // Verify real buildWindowsWatcherVbs() escapes ALL quotes for VBScript with spaces & CJK paths
+  const sampleNode = 'E:\\ChatGPT\\应用\\My Node\\node.exe';
+  const sampleEntry = 'E:\\ChatGPT\\应用\\Antigravity i18n\\src\\host\\browser-cdp.mjs';
+  const vbsBuf = buildWindowsWatcherVbs(sampleNode, sampleEntry);
   assert.equal(vbsBuf[0], 0xff, 'VBScript must start with UTF-16LE BOM 0xFF');
   assert.equal(vbsBuf[1], 0xfe, 'VBScript must start with UTF-16LE BOM 0xFE');
   const decodedVbs = vbsBuf.subarray(2).toString('utf16le');
-  assert.ok(decodedVbs.includes('C:\\Users\\王小明\\Desktop\\Antigravity-ZH'));
+  assert.ok(
+    decodedVbs.includes(
+      `sh.Run """${sampleNode}"" --disable-warning=ExperimentalWarning ""${sampleEntry}""", 0, False`
+    ),
+    `Expected properly triple-quoted VBScript sh.Run line, got:\n${decodedVbs}`
+  );
   assert.ok(decodedVbs.includes('\r\n'));
 
   const psSrc = `$sh.CreateShortcut('C:\\Users\\王小明\\OneDrive\\桌面\\Antigravity (Localized).lnk')`;
@@ -537,4 +548,128 @@ test('Platform discovery, Windows UTF-16LE VBScript, PowerShell Base64, and CRLF
   assert.ok(ps1.includes('[System.Text.Encoding]::UTF8'));
   assert.ok(cmd.includes('chcp 65001'));
   assert.ok(cmd.includes('-ExecutionPolicy Bypass'));
+});
+
+test('Windows custom install discovery supports AGZH_APP_PATH, detectedAppPaths, caching/cooldown, and TaskBar shortcuts', () => {
+  resetWindowsDiscoveryCache();
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agzh-win-discovery-'));
+  const customDir = path.join(tmpRoot, '应用', 'Antigravity');
+  fs.mkdirSync(customDir, { recursive: true });
+  const fakeExe = path.join(customDir, 'Antigravity.exe');
+  fs.writeFileSync(fakeExe, 'stub', 'utf8');
+
+  try {
+    // 1. Direct AGZH_APP_PATH override (file and directory)
+    const viaEnvFile = locateInstallations({
+      platform: 'win32',
+      homeDir: 'C:\\Users\\王小明',
+      env: { AGZH_APP_PATH: fakeExe },
+      detectedAppPaths: {}
+    });
+    assert.equal(viaEnvFile[0].appPath, fakeExe);
+    assert.equal(viaEnvFile[0].present, true);
+    assert.equal(viaEnvFile[1].appPath, '');
+
+    const viaEnvDir = locateInstallations({
+      platform: 'win32',
+      homeDir: 'C:\\Users\\王小明',
+      env: { AGZH_APP_PATH: customDir },
+      detectedAppPaths: {}
+    });
+    assert.equal(viaEnvDir[0].appPath, fakeExe);
+
+    // 2. Config detectedAppPaths override
+    const viaPrefs = locateInstallations({
+      platform: 'win32',
+      homeDir: 'C:\\Users\\王小明',
+      env: {},
+      detectedAppPaths: { stable: fakeExe }
+    });
+    assert.equal(viaPrefs[0].appPath, fakeExe);
+
+    // 3. Fallback probe caching & 60s miss cooldown
+    resetWindowsDiscoveryCache();
+    let probeCount = 0;
+    let fakeNow = 1_000_000;
+    const missProbe = () => {
+      probeCount++;
+      return {};
+    };
+    const rMiss1 = locateInstallations({
+      platform: 'win32',
+      homeDir: 'C:\\Users\\王小明',
+      env: {},
+      detectedAppPaths: {},
+      _winProbe: missProbe,
+      _now: () => fakeNow
+    });
+    assert.equal(rMiss1[0].appPath, '');
+    assert.equal(probeCount, 1);
+
+    // Within 60s cooldown -> must NOT invoke probe again
+    fakeNow += WIN_DISCOVERY_COOLDOWN_MS - 1000;
+    locateInstallations({
+      platform: 'win32',
+      homeDir: 'C:\\Users\\王小明',
+      env: {},
+      detectedAppPaths: {},
+      _winProbe: missProbe,
+      _now: () => fakeNow
+    });
+    assert.equal(probeCount, 1, 'Miss cooldown must prevent repeated PowerShell invocations within 60s');
+
+    // After 60s cooldown -> probe runs again and caches hit
+    fakeNow += 2000;
+    const hitProbe = () => {
+      probeCount++;
+      return { stable: fakeExe };
+    };
+    const rHit1 = locateInstallations({
+      platform: 'win32',
+      homeDir: 'C:\\Users\\王小明',
+      env: {},
+      detectedAppPaths: {},
+      _winProbe: hitProbe,
+      _now: () => fakeNow
+    });
+    assert.equal(rHit1[0].appPath, fakeExe);
+    assert.equal(probeCount, 2);
+
+    // Subsequent call must hit in-memory cache with 0 probe calls even past 60s
+    fakeNow += WIN_DISCOVERY_COOLDOWN_MS * 5;
+    const rHit2 = locateInstallations({
+      platform: 'win32',
+      homeDir: 'C:\\Users\\王小明',
+      env: {},
+      detectedAppPaths: {},
+      _winProbe: hitProbe,
+      _now: () => fakeNow
+    });
+    assert.equal(rHit2[0].appPath, fakeExe);
+    assert.equal(probeCount, 2, 'Cached valid executable path must be reused without re-probing');
+
+    // 4. TaskBar shortcut directory included alongside Desktop and Start Menu
+    const dirs = getWindowsShortcutDirs({
+      homeDir: 'C:\\Users\\王小明',
+      env: { APPDATA: 'C:\\Users\\王小明\\AppData\\Roaming' },
+      resolveSpecialFolder: (_name, fb) => fb
+    });
+    assert.equal(dirs.desktopDir, 'C:\\Users\\王小明\\Desktop');
+    assert.equal(dirs.programsDir, 'C:\\Users\\王小明\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs');
+    assert.equal(
+      dirs.taskBarDir,
+      'C:\\Users\\王小明\\AppData\\Roaming\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar'
+    );
+
+    // 5. Discovery script covers process, shortcuts (including TaskBar), and registry uninstall/App Paths
+    const psDiscovery = buildWindowsDiscoveryScript();
+    assert.ok(psDiscovery.includes('Win32_Process'));
+    assert.ok(psDiscovery.includes('User Pinned\\TaskBar'));
+    assert.ok(psDiscovery.includes('WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall'));
+    assert.ok(psDiscovery.includes('App Paths'));
+  } finally {
+    resetWindowsDiscoveryCache();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });
