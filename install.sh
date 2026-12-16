@@ -49,9 +49,8 @@ provision_portable_node() {
 NODE_BIN="$(find_node_bin || provision_portable_node)"
 chmod +x "$SCRIPT_DIR/bin/agzh.mjs" "$SCRIPT_DIR/uninstall.sh" "$SCRIPT_DIR/scripts/validate-locales.mjs" 2>/dev/null || true
 
-EXTRA_ARGS=()
 if [ "$#" -ge 2 ]; then
-  EXTRA_ARGS=("${@:2}")
+  "$NODE_BIN" --disable-warning=ExperimentalWarning "$SCRIPT_DIR/bin/agzh.mjs" install --lang "$LANG_CHOICE" "${@:2}"
+else
+  "$NODE_BIN" --disable-warning=ExperimentalWarning "$SCRIPT_DIR/bin/agzh.mjs" install --lang "$LANG_CHOICE"
 fi
-
-"$NODE_BIN" --disable-warning=ExperimentalWarning "$SCRIPT_DIR/bin/agzh.mjs" install --lang "$LANG_CHOICE" "${EXTRA_ARGS[@]}"

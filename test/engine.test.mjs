@@ -21,6 +21,9 @@ import {
   resolveLocaleTag
 } from '../src/core/bundle.mjs';
 import {
+  ANTIGRAVITY_UI_CHECK_EXPR
+} from '../src/host/browser-cdp.mjs';
+import {
   WIN_DISCOVERY_COOLDOWN_MS,
   buildWindowsDiscoveryScript,
   buildWindowsWatcherVbs,
@@ -232,9 +235,10 @@ function buildMockDom() {
       return null;
     }
     querySelector(sel) {
+      const sels = sel.split(',').map((s) => s.trim()).filter(Boolean);
       for (const c of this.childNodes) {
         if (c.nodeType === 1) {
-          if (c.matchesOne(sel)) return c;
+          if (sels.some((s) => c.matchesOne(s))) return c;
           const hit = c.querySelector(sel);
           if (hit) return hit;
         }
@@ -672,4 +676,66 @@ test('Windows custom install discovery supports AGZH_APP_PATH, detectedAppPaths,
     resetWindowsDiscoveryCache();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test('Cache-busted stylesheet links (Antigravity 2.41.1+ ?v=hash) match UI detection and suppress hive iframe capsule', () => {
+  const evalCheck = (href, proto = 'http:') => {
+    const { document, head } = buildMockDom();
+    if (href) {
+      const link = document.createElement('link');
+      link.setAttribute('rel', 'stylesheet');
+      link.setAttribute('href', href);
+      head.appendChild(link);
+    }
+    const ctx = { document, location: { protocol: proto } };
+    vm.createContext(ctx);
+    return vm.runInContext(ANTIGRAVITY_UI_CHECK_EXPR, ctx);
+  };
+
+  assert.equal(evalCheck('/jetbox.css?v=4374f81b'), true);
+  assert.equal(evalCheck('/compiled_tailwind.css?v=ad35c2ed'), true);
+  assert.equal(evalCheck('/hive.css?v=99aabbcc'), true);
+  assert.equal(evalCheck('/jetbox.css'), true);
+  assert.equal(evalCheck('/unrelated.css?v=1'), false);
+
+  // Verify dom-engine suppresses floating overlay capsule on cache-busted /hive.css?v=... subframes
+  const { document, head, body } = buildMockDom();
+  const hiveLink = document.createElement('link');
+  hiveLink.setAttribute('rel', 'stylesheet');
+  hiveLink.setAttribute('href', '/hive.css?v=99aabbcc');
+  head.appendChild(hiveLink);
+
+  const btn = document.createElement('button');
+  btn.textContent = 'Settings';
+  body.appendChild(btn);
+
+  const store = new Map();
+  const ctx = {
+    window: null,
+    document,
+    location: { protocol: 'http:' },
+    NodeFilter: { SHOW_ELEMENT: 1, SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 },
+    MutationObserver: class { observe() {} disconnect() {} },
+    localStorage: {
+      getItem: (k) => store.get(k) ?? null,
+      setItem: (k, v) => store.set(k, String(v))
+    },
+    navigator: { clipboard: { writeText: async () => {} } },
+    requestAnimationFrame: (fn) => setTimeout(fn, 0),
+    cancelAnimationFrame: clearTimeout,
+    setTimeout,
+    clearTimeout
+  };
+  ctx.window = ctx;
+  ctx.window.self = ctx.window;
+  ctx.window.top = ctx.window;
+  ctx.window.addEventListener = () => {};
+  ctx.window.removeEventListener = () => {};
+
+  const { script } = compileSelfContainedPayload({ prefsOverride: { locale: 'zh-CN' } });
+  vm.createContext(ctx);
+  vm.runInContext(script, ctx);
+
+  assert.equal(btn.textContent, '设置', 'Hive subframe text must still localize');
+  assert.equal(document.getElementById('agzh-overlay-root'), null, 'Hive subframe with ?v=hash must not mount duplicate floating capsule');
 });

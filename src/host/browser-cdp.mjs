@@ -25,6 +25,14 @@ import {
 
 const ALLOWED_TARGET_TYPES = new Set(['page', 'iframe', 'webview', 'other']);
 const HOST_BINDING_NAME = '__AGZH_HOST_CALL__';
+const MAX_INJECT_ATTEMPTS = 5;
+
+export const ANTIGRAVITY_UI_CHECK_EXPR = `Boolean(
+  document.querySelector('link[href^="/jetbox.css"], link[href^="/compiled_tailwind.css"], link[href^="/hive.css"], [data-testid="settings-sidebar"], [data-testid="conversation-list-sidebar"]') ||
+  location.protocol === 'plugin:' ||
+  location.protocol === 'vscode-file:' ||
+  location.protocol === 'vscode-webview:'
+)`;
 
 function isLocalizerCandidateTarget(info) {
   if (!info || !info.targetId) return false;
@@ -92,32 +100,45 @@ export function openBrowserMultiplexer(endpoint, getBundle, { onHostPrefsChanged
         if (added?.result?.identifier) meta.scriptId = added.result.identifier;
       };
 
-      const injectIntoSession = async (sessionId) => {
+      const injectIntoSession = async (sessionId, { force = false } = {}) => {
         const meta = attachedSessions.get(sessionId);
-        if (!meta) return;
-        const { script } = getBundle();
+        if (!meta) return false;
+        const { script, stamp } = getBundle();
 
-        await sendCdp('Page.enable', {}, sessionId);
-        await sendCdp('Runtime.enable', {}, sessionId);
-        await sendCdp('Runtime.addBinding', { name: HOST_BINDING_NAME }, sessionId);
+        if (!meta.initialized) {
+          await sendCdp('Page.enable', {}, sessionId);
+          await sendCdp('Runtime.enable', {}, sessionId);
+          await sendCdp('Runtime.addBinding', { name: HOST_BINDING_NAME }, sessionId);
+          meta.initialized = true;
+        }
 
+        meta.attempts += 1;
         const check = await sendCdp(
           'Runtime.evaluate',
           {
-            expression: `Boolean(
-              document.querySelector('link[href="/jetbox.css"], link[href="/compiled_tailwind.css"], link[href="/hive.css"], [data-testid="settings-sidebar"], [data-testid="conversation-list-sidebar"]') ||
-              location.protocol === 'plugin:' ||
-              location.protocol === 'vscode-file:' ||
-              location.protocol === 'vscode-webview:'
-            )`,
+            expression: ANTIGRAVITY_UI_CHECK_EXPR,
             returnByValue: true
           },
           sessionId
         );
-        if (check?.result?.result?.value !== true) return;
+        if (check?.result?.result?.value !== true) return false;
+
+        if (!force && meta.injected) {
+          const alive = await sendCdp(
+            'Runtime.evaluate',
+            {
+              expression: `Boolean(window.__AGZH__ && window.__AGZH__.stamp === ${JSON.stringify(stamp)})`,
+              returnByValue: true
+            },
+            sessionId
+          );
+          if (alive?.result?.result?.value === true) return true;
+        }
 
         await refreshNewDocumentScript(sessionId, script);
         await sendCdp('Runtime.evaluate', { expression: script, returnByValue: true }, sessionId);
+        meta.injected = true;
+        return true;
       };
 
       const handleHostCall = async (rawPayload) => {
@@ -137,7 +158,8 @@ export function openBrowserMultiplexer(endpoint, getBundle, { onHostPrefsChanged
 
           const packData = targetLocale === 'en' ? null : buildClientPack(targetLocale);
           const pushExpr = `window.__AGZH__?.receiveLocalePack?.(${JSON.stringify(targetLocale)}, ${JSON.stringify(packData)}, ${JSON.stringify(saved)})`;
-          for (const sid of attachedSessions.keys()) {
+          for (const [sid, meta] of attachedSessions.entries()) {
+            if (!meta.injected) continue;
             await sendCdp('Runtime.evaluate', { expression: pushExpr, returnByValue: true }, sid);
             if (nextBundle?.script) {
               await refreshNewDocumentScript(sid, nextBundle.script);
@@ -150,7 +172,8 @@ export function openBrowserMultiplexer(endpoint, getBundle, { onHostPrefsChanged
           const saved = writePreferences(req.prefs);
           const nextBundle = onHostPrefsChanged ? onHostPrefsChanged(saved) : compileSelfContainedPayload({ prefsOverride: saved });
           if (nextBundle?.script) {
-            for (const sid of attachedSessions.keys()) {
+            for (const [sid, meta] of attachedSessions.entries()) {
+              if (!meta.injected) continue;
               await refreshNewDocumentScript(sid, nextBundle.script);
             }
           }
@@ -160,7 +183,23 @@ export function openBrowserMultiplexer(endpoint, getBundle, { onHostPrefsChanged
       const attachCandidate = async (targetInfo) => {
         if (!isLocalizerCandidateTarget(targetInfo)) return;
         const tid = targetInfo.targetId;
-        if (targetToSession.has(tid) || attachingTargets.has(tid)) return;
+        const nextUrl = String(targetInfo.url || '');
+        const existingSid = targetToSession.get(tid);
+        if (existingSid) {
+          const meta = attachedSessions.get(existingSid);
+          if (meta) {
+            if (nextUrl && nextUrl !== meta.url) {
+              meta.url = nextUrl;
+              meta.injected = false;
+              meta.attempts = 0;
+            }
+            if (!meta.injected && meta.attempts < MAX_INJECT_ATTEMPTS) {
+              await injectIntoSession(existingSid);
+            }
+          }
+          return;
+        }
+        if (attachingTargets.has(tid)) return;
         attachingTargets.add(tid);
         try {
           const attached = await sendCdp('Target.attachToTarget', {
@@ -169,7 +208,14 @@ export function openBrowserMultiplexer(endpoint, getBundle, { onHostPrefsChanged
           });
           const sid = attached?.result?.sessionId;
           if (sid && !attachedSessions.has(sid)) {
-            attachedSessions.set(sid, { targetId: tid, scriptId: '' });
+            attachedSessions.set(sid, {
+              targetId: tid,
+              url: nextUrl,
+              scriptId: '',
+              initialized: false,
+              injected: false,
+              attempts: 0
+            });
             targetToSession.set(tid, sid);
             await injectIntoSession(sid);
           }
@@ -194,8 +240,22 @@ export function openBrowserMultiplexer(endpoint, getBundle, { onHostPrefsChanged
             const info = attachedSessions.get(sid);
             if (info) targetToSession.delete(info.targetId);
             attachedSessions.delete(sid);
-          } else if (msg.method === 'Page.frameNavigated' && msg.sessionId && !msg.params?.frame?.parentId) {
-            setTimeout(() => injectIntoSession(msg.sessionId).catch(() => {}), 120);
+          } else if (
+            (msg.method === 'Page.frameNavigated' && msg.sessionId && !msg.params?.frame?.parentId) ||
+            (msg.method === 'Page.domContentEventFired' && msg.sessionId) ||
+            (msg.method === 'Page.loadEventFired' && msg.sessionId)
+          ) {
+            const meta = attachedSessions.get(msg.sessionId);
+            if (meta) {
+              if (msg.method === 'Page.frameNavigated') {
+                meta.injected = false;
+                meta.attempts = 0;
+              }
+              if (!meta.injected) {
+                const delay = msg.method === 'Page.frameNavigated' ? 120 : 40;
+                setTimeout(() => injectIntoSession(msg.sessionId).catch(() => {}), delay);
+              }
+            }
           } else if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === HOST_BINDING_NAME) {
             handleHostCall(msg.params?.payload).catch(() => {});
           }
@@ -206,8 +266,16 @@ export function openBrowserMultiplexer(endpoint, getBundle, { onHostPrefsChanged
         wsUrl: endpoint.wsUrl,
         isAlive: () => ws.readyState === WebSocket.OPEN,
         async broadcastReload() {
-          for (const sid of attachedSessions.keys()) {
-            await injectIntoSession(sid);
+          for (const [sid, meta] of attachedSessions.entries()) {
+            meta.attempts = 0;
+            await injectIntoSession(sid, { force: true });
+          }
+        },
+        async retryUninjected() {
+          for (const [sid, meta] of attachedSessions.entries()) {
+            if (!meta.injected && meta.attempts < MAX_INJECT_ATTEMPTS) {
+              await injectIntoSession(sid);
+            }
           }
         },
         async evaluateAcrossSessions(expression) {
@@ -318,6 +386,12 @@ export async function runWatcherLoop() {
   };
 
   async function reconcileConnections(forcePush = false) {
+    if (!fs.existsSync(PID_FILE)) {
+      try {
+        fs.writeFileSync(PID_FILE, String(process.pid), 'utf8');
+      } catch {}
+    }
+
     const nextBundle = compileSelfContainedPayload();
     const bundleChanged = forcePush || nextBundle.stamp !== currentBundle.stamp;
     currentBundle = nextBundle;
@@ -337,6 +411,7 @@ export async function runWatcherLoop() {
 
       if (existing && existing.isAlive() && existing.wsUrl === ep.wsUrl) {
         if (bundleChanged) await existing.broadcastReload();
+        else await existing.retryUninjected();
       } else {
         if (existing) existing.close();
         const mux = await openBrowserMultiplexer(ep, () => currentBundle, { onHostPrefsChanged });

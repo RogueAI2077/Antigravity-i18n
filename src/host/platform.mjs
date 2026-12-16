@@ -677,6 +677,17 @@ export function registerAutostart(enable = true, { homeDir = os.homedir() } = {}
     const plistFile = path.join(dir, `${LAUNCHD_ID}.plist`);
     const uid = typeof process.getuid === 'function' ? process.getuid() : 501;
 
+    // Retire legacy v1 LaunchAgent if present so upgrades never run duplicate watchers
+    for (const oldId of ['me.bulegefeng.agzh']) {
+      const oldPlist = path.join(dir, `${oldId}.plist`);
+      if (fs.existsSync(oldPlist)) {
+        spawnSync('launchctl', ['bootout', `gui/${uid}/${oldId}`], { stdio: 'ignore' });
+        try {
+          fs.unlinkSync(oldPlist);
+        } catch {}
+      }
+    }
+
     if (!enable) {
       spawnSync('launchctl', ['bootout', `gui/${uid}/${LAUNCHD_ID}`], { stdio: 'ignore' });
       try {

@@ -2,6 +2,15 @@
 
 All notable changes to **Antigravity-i18n** (formerly `Antigravity-ZH`) are documented here.
 
+## [2.0.3] — 2026-12-15
+
+### Antigravity v2.41.1+ Compatibility & macOS Installer Fixes
+- **Fixed P0 cache-busted stylesheet detection (`src/host/browser-cdp.mjs`, `src/runtime/dom-engine.js`)**: Antigravity `v2.41.1` appended `?v=<hash>` query strings to core stylesheets (`/jetbox.css?v=...`, `/compiled_tailwind.css?v=...`, `/hive.css?v=...`), breaking exact `href=` selectors during cold launch. Switched all stylesheet checks to prefix selectors (`href^=`) so both main workbench injection and hive subframe capsule suppression work reliably across versioned assets.
+- **Fixed cold-boot injection race & PID file persistence (`src/host/browser-cdp.mjs`)**: Added `Page.domContentEventFired` / `Page.loadEventFired` listeners, URL-change resets on `Target.targetInfoChanged`, and bounded retry (`retryUninjected()`, max 5 attempts per navigation) so sessions attached before React hydration always self-heal once the UI finishes loading. Also restores `agzh-watcher.pid` during watcher reconciliation if macOS temp cleanup removes it.
+- **Fixed macOS Bash 3.2 `install.sh` error (`unbound variable`)**: Avoided expanding an empty `"${EXTRA_ARGS[@]}"` array under `set -u` when running `./install.sh` or `./install.sh <lang>` with 0–1 arguments on stock macOS `/bin/bash`.
+- **Automatic legacy macOS LaunchAgent cleanup (`src/host/platform.mjs`)**: `registerAutostart()` now boots out and removes legacy v1 `me.bulegefeng.agzh.plist` when installing/uninstalling v2 `io.github.rogueai2077.agzh`, preventing duplicate background watchers.
+- **Added regression test coverage (`test/engine.test.mjs`)**: Verified `ANTIGRAVITY_UI_CHECK_EXPR` and `dom-engine.js` against `?v=<hash>` stylesheets (8/8 tests passing).
+
 ## [2.0.2] — 2026-12-13
 
 ### Windows Reliability & Custom Install Path Fixes

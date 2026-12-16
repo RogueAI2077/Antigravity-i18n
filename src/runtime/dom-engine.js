@@ -854,12 +854,12 @@
 
     function isPrimaryWorkbench() {
       const q = (sel) => (typeof document.querySelector === 'function' ? document.querySelector(sel) : null);
-      if (q('link[href="/hive.css"]')) return false;
+      if (q('link[href^="/hive.css"]')) return false;
       const proto = window.location?.protocol || '';
       if (proto === 'plugin:' || proto === 'vscode-webview:') return false;
       return Boolean(
         window.self === window.top ||
-        q('link[href="/jetbox.css"], link[href="/compiled_tailwind.css"], [data-testid="conversation-list-sidebar"], [data-testid="settings-sidebar"]')
+        q('link[href^="/jetbox.css"], link[href^="/compiled_tailwind.css"], [data-testid="conversation-list-sidebar"], [data-testid="settings-sidebar"]')
       );
     }
 

@@ -10,7 +10,7 @@
 
 <p>
   <img src="https://img.shields.io/badge/Validated-21%2F21%20Locales%20(55%2C713%20Entries)-10b981?style=flat-square" alt="21/21 Locales Validated" />
-  <a href="https://github.com/RogueAI2077/Antigravity-i18n/releases/latest"><img src="https://img.shields.io/badge/Version-v2.0.2-2563eb?style=flat-square" alt="Version" /></a>
+  <a href="https://github.com/RogueAI2077/Antigravity-i18n/releases/latest"><img src="https://img.shields.io/badge/Version-v2.0.3-2563eb?style=flat-square" alt="Version" /></a>
   <img src="https://img.shields.io/badge/Antigravity-v2.36.0%20%26%20v2.x-0ea5e9?style=flat-square" alt="Supported Antigravity Versions" />
   <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-0284c7?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Locales-21%20Languages%20%2B%20RTL-10b981?style=flat-square" alt="Languages" />
